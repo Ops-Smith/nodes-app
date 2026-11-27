@@ -1,5 +1,5 @@
 // Use environment variable or default - this can be set via Docker environment
-const BACKEND_URL = '/api';
+const BACKEND_URL = window.BACKEND_URL || '/api';
 // const BACKEND_URL = 'http://localhost:3000/api';
 
 // Global variables
@@ -9,10 +9,13 @@ window.backendConnected = false;
 window.healthCheckRetries = 0;
 window.MAX_HEALTH_RETRIES = 5;
 
-// Check backend status on page load
-document.addEventListener('DOMContentLoaded', function() {
+// Check backend status on page load (handles dynamic script injection)
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializeApp);
+} else {
+    // DOMContentLoaded has already fired (because this script was injected dynamically)
     initializeApp();
-});
+}
 
 function initializeApp() {
     setupEventListeners();
