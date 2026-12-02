@@ -9,8 +9,8 @@ set -e
 #   ./run.sh           -> (Default/up) Stops/removes containers, deletes images, 
 #                         rebuilds from scratch, and starts the app.
 #   ./run.sh up        -> Same as above (Full clean, rebuild, and start).
-#   ./run.sh clean     -> Stops and removes containers, deletes images. 
-#                         Does NOT rebuild or start anything.
+#   ./run.sh clean     -> Stops containers, removes containers, deletes images,
+#                         removes network, and prompts to delete named & anonymous volumes.
 #   ./run.sh down      -> Stops and removes containers ONLY. 
 #                         Leaves the built images in place for faster startup.
 # ==============================================================================
@@ -29,14 +29,18 @@ BACKEND_IMAGE="backend:1.0.0"
 FRONTEND_IMAGE="frontend:1.0.0"
 MONGO_IMAGE="mongo:6.0"
 
+BACKEND_VOLUME="demo-backend-logs"
+MONGO_VOLUME="demo-mongo-data"
+NETWORK_NAME="demo-network"
+
 # Function to print usage
 usage() {
     echo -e "${BLUE}Usage:${NC} $0 [command]"
     echo ""
     echo -e "${YELLOW}Commands:${NC}"
     echo -e "  up|start    (Default) Cleans everything, rebuilds, and starts the app"
-    echo -e "  clean       Stops containers, removes containers, and deletes images"
-    echo -e "  down|stop   Stops and removes containers (keeps images)"
+    echo -e "  clean       Stops containers, removes containers, deletes images, removes network, prompts to delete volumes (named and anonymous)"
+    echo -e "  down|stop   Stops and removes containers (keeps images and volumes)"
     echo ""
     exit 1
 }
@@ -62,6 +66,95 @@ delete_images() {
     echo ""
 }
 
+remove_network() {
+    echo -e "${YELLOW}🌐 Removing Docker network...${NC}"
+    docker network rm $NETWORK_NAME 2>/dev/null && echo -e "${GREEN}✅ Removed $NETWORK_NAME${NC}" || echo -e "${YELLOW}📝 $NETWORK_NAME not found or in use${NC}"
+    echo ""
+}
+
+prompt_and_delete_volumes() {
+    echo -e "${YELLOW}📦 Checking existing volumes...${NC}"
+    
+    # Get ALL volumes on the system
+    ALL_VOLUMES=$(docker volume ls -q)
+    
+    if [ -z "$ALL_VOLUMES" ]; then
+        echo -e "${YELLOW}📝 No volumes found on the system.${NC}"
+        echo ""
+        return
+    fi
+
+    # Separate our known named volumes
+    NAMED_VOLUMES=$(echo "$ALL_VOLUMES" | grep -E "^(${BACKEND_VOLUME}|${MONGO_VOLUME})$" || true)
+    
+    # Anonymous volumes are 64-char hex UUIDs. We catch any UUID volume not tied to a container.
+    # To be safer, we get volumes that are currently unused (not attached to any container)
+    UNUSED_VOLUMES=$(docker volume ls -qf dangling=true || true)
+    
+    # --- PART 1: NAMED VOLUMES ---
+    if [ -n "$NAMED_VOLUMES" ]; then
+        echo -e "${BLUE}Found the following NAMED application volumes:${NC}"
+        echo -e "${YELLOW}$NAMED_VOLUMES${NC}"
+        echo ""
+        echo -e "${RED}⚠️  WARNING: Deleting these volumes will permanently erase your persistent data (MongoDB messages, backend logs).${NC}"
+        echo -e "${GREEN}   Note: Volumes are designed to survive container lifecycles for data persistence.${NC}"
+        echo ""
+        
+        read -p "Do you want to DELETE these NAMED volumes permanently? (y/N): " confirm_named
+        
+        case "$confirm_named" in
+            [yY][eE][sS]|[yY])
+                echo -e "${YELLOW}🗑️  Deleting named volumes...${NC}"
+                for vol in $NAMED_VOLUMES; do
+                    docker volume rm "$vol" 2>/dev/null && echo -e "${GREEN}✅ Deleted named volume: $vol${NC}" || echo -e "${RED}❌ Failed to delete: $vol${NC}"
+                done
+                ;;
+            *)
+                echo -e "${YELLOW}📝 Skipping named volume deletion. Your data has been preserved.${NC}"
+                ;;
+        esac
+        echo ""
+    else
+        echo -e "${YELLOW}📝 No named application volumes found ($BACKEND_VOLUME, $MONGO_VOLUME).${NC}"
+        echo ""
+    fi
+
+    # --- PART 2: ANONYMOUS / DANGLING VOLUMES ---
+    # Note: A "dangling" volume is one not attached to any container.
+    # This is the safe way to catch anonymous volumes without deleting user's unrelated data.
+    if [ -n "$UNUSED_VOLUMES" ]; then
+        # Exclude our named volumes from this list
+        OTHER_UNUSED=$(echo "$UNUSED_VOLUMES" | grep -vE "^(${BACKEND_VOLUME}|${MONGO_VOLUME})$" || true)
+        
+        if [ -n "$OTHER_UNUSED" ]; then
+            echo -e "${BLUE}Found the following UNUSED (dangling) volumes, likely anonymous volumes from previous runs:${NC}"
+            echo -e "${YELLOW}$OTHER_UNUSED${NC}"
+            echo ""
+            echo -e "${RED}⚠️  WARNING: These volumes are not attached to any container. Deleting them cleans up disk space.${NC}"
+            echo -e "${GREEN}   These are usually safe to delete — they are orphaned anonymous volumes.${NC}"
+            echo ""
+            
+            read -p "Do you want to DELETE these ORPHANED/ANONYMOUS volumes? (y/N): " confirm_anon
+            
+            case "$confirm_anon" in
+                [yY][eE][sS]|[yY])
+                    echo -e "${YELLOW}🗑️  Deleting orphaned anonymous volumes...${NC}"
+                    for vol in $OTHER_UNUSED; do
+                        docker volume rm "$vol" 2>/dev/null && echo -e "${GREEN}✅ Deleted volume: $vol${NC}" || echo -e "${RED}❌ Failed to delete: $vol (in use?)${NC}"
+                    done
+                    ;;
+                *)
+                    echo -e "${YELLOW}📝 Skipping orphaned volume deletion.${NC}"
+                    ;;
+            esac
+            echo ""
+        else
+            echo -e "${YELLOW}📝 No orphaned/anonymous volumes found.${NC}"
+            echo ""
+        fi
+    fi
+}
+
 build_images() {
     echo -e "${YELLOW}🔨 Building Docker images...${NC}"
     docker build -t $BACKEND_IMAGE ./backend && echo -e "${GREEN}✅ Backend image built successfully${NC}"
@@ -76,19 +169,19 @@ start_app() {
     echo ""
 
     echo -e "${YELLOW}📦 Creating Docker volumes...${NC}"
-    # We now create a volume for Mongo, not the backend.
-    docker volume create demo-mongo-data 2>/dev/null && echo -e "${GREEN}✅ Created demo-mongo-data volume${NC}" || echo -e "${YELLOW}📝 demo-mongo-data volume already exists${NC}"
+    docker volume create $BACKEND_VOLUME 2>/dev/null && echo -e "${GREEN}✅ Created $BACKEND_VOLUME volume${NC}" || echo -e "${YELLOW}📝 $BACKEND_VOLUME volume already exists${NC}"
+    docker volume create $MONGO_VOLUME 2>/dev/null && echo -e "${GREEN}✅ Created $MONGO_VOLUME volume${NC}" || echo -e "${YELLOW}📝 $MONGO_VOLUME volume already exists${NC}"
     echo ""
 
     echo -e "${YELLOW}🌐 Creating Docker network...${NC}"
-    docker network create demo-network 2>/dev/null && echo -e "${GREEN}✅ Created demo-network${NC}" || echo -e "${YELLOW}📝 demo-network already exists${NC}"
+    docker network create $NETWORK_NAME 2>/dev/null && echo -e "${GREEN}✅ Created $NETWORK_NAME${NC}" || echo -e "${YELLOW}📝 $NETWORK_NAME already exists${NC}"
     echo ""
 
     echo -e "${YELLOW}🗄️  Starting MongoDB container...${NC}"
     docker run -d \
       --name $MONGO_CONTAINER \
-      --network demo-network \
-      -v demo-mongo-data:/data/db \
+      --network $NETWORK_NAME \
+      -v $MONGO_VOLUME:/data/db \
       $MONGO_IMAGE && echo -e "${GREEN}✅ MongoDB container started${NC}"
     echo ""
 
@@ -99,7 +192,8 @@ start_app() {
     echo -e "${YELLOW}🔧 Starting backend container...${NC}"
     docker run -d \
       --name $BACKEND_CONTAINER \
-      --network demo-network \
+      --network $NETWORK_NAME \
+      -v $BACKEND_VOLUME:/app/logs \
       -e NODE_ENV=production \
       -e MONGO_URI="mongodb://$MONGO_CONTAINER:27017/messagesdb" \
       $BACKEND_IMAGE && echo -e "${GREEN}✅ Backend container started${NC}"
@@ -108,7 +202,7 @@ start_app() {
     echo -e "${YELLOW}🌍 Starting frontend container...${NC}"
     docker run -d \
       --name $FRONTEND_CONTAINER \
-      --network demo-network \
+      --network $NETWORK_NAME \
       -p 3000:80 \
       $FRONTEND_IMAGE && echo -e "${GREEN}✅ Frontend container started${NC}"
     echo ""
@@ -132,6 +226,7 @@ start_app() {
         echo -e "${BLUE}📱 Frontend:${NC} ${GREEN}http://localhost:3000${NC}"
         echo -e "${BLUE}🔌 Backend API:${NC} ${GREEN}http://localhost:3000/api${NC} (proxied via nginx)"
         echo -e "${BLUE}🗄️  Database:${NC} ${GREEN}MongoDB (running internally)${NC}"
+        echo -e "${BLUE}💾 Volumes:${NC} ${GREEN}$BACKEND_VOLUME, $MONGO_VOLUME${NC}"
         echo ""
         echo -e "${YELLOW}📋 Useful commands:${NC}"
         echo -e "  To stop: ${BLUE}./run.sh down${NC}"
@@ -139,6 +234,8 @@ start_app() {
         echo -e "  To view backend logs: ${BLUE}docker logs -f $BACKEND_CONTAINER${NC}"
         echo -e "  To view frontend logs: ${BLUE}docker logs -f $FRONTEND_CONTAINER${NC}"
         echo -e "  To view mongo logs: ${BLUE}docker logs -f $MONGO_CONTAINER${NC}"
+        echo -e "  To inspect backend volume: ${BLUE}docker volume inspect $BACKEND_VOLUME${NC}"
+        echo -e "  To inspect mongo volume: ${BLUE}docker volume inspect $MONGO_VOLUME${NC}"
     else
         echo -e "${RED}========================================${NC}"
         echo -e "${RED}          ERROR! 💥${NC}"
@@ -167,7 +264,6 @@ start_app() {
 # MAIN SCRIPT LOGIC
 # ==============================================================================
 
-# Default to "up" if no argument is provided
 COMMAND="${1:-up}"
 
 case "$COMMAND" in
@@ -176,14 +272,17 @@ case "$COMMAND" in
         echo ""
         stop_and_remove_containers
         delete_images
+        # Note: We do NOT delete volumes on 'up' to preserve data across restarts
         build_images
         start_app
         ;;
     clean)
-        echo -e "${YELLOW}🧹 Cleaning up containers and images...${NC}"
+        echo -e "${YELLOW}🧹 Cleaning up containers, images, network, and optionally volumes...${NC}"
         echo ""
         stop_and_remove_containers
         delete_images
+        remove_network
+        prompt_and_delete_volumes
         echo -e "${GREEN}✅ Cleanup complete.${NC}"
         ;;
     down|stop)

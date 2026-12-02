@@ -245,3 +245,6 @@ docker run --rm -v demo-backend-data:/source -v $(pwd):/backup alpine tar czf /b
 This is a demo application for educational purposes.
 
 **Happy Coding! 🚀**
+
+## The image is below
+<img width="645" height="678" alt="Screenshot from 2026-12-02 15-03-18" src="https://github.com/user-attachments/assets/d4deac46-59f0-4d85-ba63-d0865f841520" />
